@@ -252,6 +252,25 @@ input:checked + .slider:before {
   min-width: 0;
 }
 
+.form-group.disabled {
+  opacity: 0.55;
+}
+
+.label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.range-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-secondary);
+  padding: 0 2px;
+}
+
 label, .label-text {
   font-size: 12px;
   font-weight: 600;
@@ -261,6 +280,10 @@ label, .label-text {
   font-size: 11px;
   color: var(--text-secondary);
   line-height: 1.3;
+}
+
+.help-text.help-warn {
+  color: #fbbf24;
 }
 
 .input-range-wrapper {
@@ -289,6 +312,11 @@ input[type="range"]:disabled {
   font-size: 11px;
   min-width: 32px;
   text-align: center;
+}
+
+.badge-value.badge-warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
 }
 
 /* Patterns list */

@@ -2,8 +2,18 @@
 
 const GEMINI_URL_PATTERN = 'https://gemini.google.com/*';
 const WATCHDOG_ALARM_NAME = 'gar-keepalive-watchdog';
-const FAST_TICK_MS = 150; // While generating or retrying in a hidden tab
-const IDLE_TICK_MS = 1000; // While monitoring an idle hidden tab
+const FAST_TICK_MS = 150; // Default (medium/high) while generating or retrying in a hidden tab
+const IDLE_TICK_MS = 1000; // Default (medium/high) while monitoring an idle hidden tab
+const MODE_HEARTBEAT_MS = {
+  lowest: { fast: 1000, idle: 3000 },
+  low: { fast: 500, idle: 2000 },
+  medium: { fast: FAST_TICK_MS, idle: IDLE_TICK_MS },
+  high: { fast: FAST_TICK_MS, idle: IDLE_TICK_MS }
+};
+
+function normalizeBackgroundMode(mode) {
+  return mode === 'lowest' || mode === 'low' || mode === 'high' ? mode : 'medium';
+}
 
 const DEFAULT_SETTINGS = {
   enabled: true,
@@ -11,6 +21,7 @@ const DEFAULT_SETTINGS = {
   infiniteRetries: true,
   delaySeconds: 1,
   backgroundKeepAlive: true,
+  backgroundMode: 'medium',
   customErrorPatterns: [
     "Please try again",
     "Rate limit exceeded",
@@ -48,18 +59,20 @@ const DEFAULT_SETTINGS = {
 // ---- Runtime config cache ----
 let runtimeConfig = {
   enabled: DEFAULT_SETTINGS.enabled,
-  backgroundKeepAlive: DEFAULT_SETTINGS.backgroundKeepAlive
+  backgroundKeepAlive: DEFAULT_SETTINGS.backgroundKeepAlive,
+  backgroundMode: DEFAULT_SETTINGS.backgroundMode
 };
 let configReadyPromise = null;
 
 function ensureConfigLoaded() {
   if (!configReadyPromise) {
     configReadyPromise = chrome.storage.local
-      .get(['enabled', 'backgroundKeepAlive'])
+      .get(['enabled', 'backgroundKeepAlive', 'backgroundMode'])
       .then((res) => {
         runtimeConfig = {
           enabled: res.enabled !== false,
-          backgroundKeepAlive: res.backgroundKeepAlive !== false
+          backgroundKeepAlive: res.backgroundKeepAlive !== false,
+          backgroundMode: normalizeBackgroundMode(res.backgroundMode)
         };
         return runtimeConfig;
       })
@@ -122,6 +135,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     ...existing,
     ...DEFAULT_SETTINGS,
     backgroundKeepAlive: inheritedKeepAlive,
+    backgroundMode: normalizeBackgroundMode(existing.backgroundMode),
     customErrorPatterns: mergedPatterns,
     stats: existing.stats || DEFAULT_SETTINGS.stats
   };
@@ -134,7 +148,8 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   await chrome.storage.local.set(updated);
   runtimeConfig = {
     enabled: updated.enabled !== false,
-    backgroundKeepAlive: updated.backgroundKeepAlive !== false
+    backgroundKeepAlive: updated.backgroundKeepAlive !== false,
+    backgroundMode: updated.backgroundMode
   };
   configReadyPromise = Promise.resolve(runtimeConfig);
 
@@ -153,6 +168,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (changes.backgroundKeepAlive) {
     runtimeConfig.backgroundKeepAlive = changes.backgroundKeepAlive.newValue !== false;
+    configChanged = true;
+  }
+  if (changes.backgroundMode) {
+    runtimeConfig.backgroundMode = normalizeBackgroundMode(changes.backgroundMode.newValue);
     configChanged = true;
   }
 
@@ -219,6 +238,8 @@ const heartbeatPorts = new Map();
 // }
 let heartbeatTimer = null;
 let heartbeatIntervalMs = 0;
+let activeFastTickMs = FAST_TICK_MS;
+let activeIdleTickMs = IDLE_TICK_MS;
 
 async function isTabBackgrounded(tabId) {
   try {
@@ -385,21 +406,26 @@ function syncHeartbeatTimer() {
     }
   }
 
-  const desiredInterval = !anyHidden ? 0 : anyHiddenBusy ? FAST_TICK_MS : IDLE_TICK_MS;
-  if (desiredInterval === heartbeatIntervalMs) return;
+  const { fast, idle } = MODE_HEARTBEAT_MS[normalizeBackgroundMode(runtimeConfig.backgroundMode)];
+  const desiredInterval = !anyHidden ? 0 : anyHiddenBusy ? fast : idle;
+  if (desiredInterval === heartbeatIntervalMs && fast === activeFastTickMs && idle === activeIdleTickMs) {
+    return;
+  }
 
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
   heartbeatIntervalMs = desiredInterval;
+  activeFastTickMs = fast;
+  activeIdleTickMs = idle;
 
   if (desiredInterval > 0) {
     heartbeatTimer = setInterval(() => {
       const now = Date.now();
       for (const entry of heartbeatPorts.values()) {
         if (!entry.hidden) continue;
-        const minGap = entry.busy ? FAST_TICK_MS - 20 : IDLE_TICK_MS - 50;
+        const minGap = entry.busy ? activeFastTickMs - 20 : activeIdleTickMs - 50;
         if (now - entry.lastTickAt < minGap) continue;
         entry.lastTickAt = now;
         try {

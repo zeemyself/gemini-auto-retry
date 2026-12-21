@@ -18,7 +18,68 @@
   if (window.__garPageVisibilityInstalled) return;
   window.__garPageVisibilityInstalled = true;
 
+  const BACKGROUND_PROFILES = {
+    lowest: {
+      continuousBurst: false,
+      burstOnStreamEnd: false,
+      streamingRafIntervalMs: 2000, // ~0.5fps while streaming (experimental)
+      idleRafIntervalMs: 4000,      // ~0.25fps while idle
+      catchUpDelayMs: 250,
+      catchUpWindowMs: 500,         // gar:flush-now (Retry click) only
+      fallbackPollMs: null,
+      maxBurstFrames: 15,
+      minObserverPollMs: 2000,
+      coalesceObserverPoll: true,
+      settleAnimationsWhenUnstalled: false
+    },
+    low: {
+      continuousBurst: false,
+      burstOnStreamEnd: true,
+      streamingRafIntervalMs: 1000, // ~1fps while streaming
+      idleRafIntervalMs: 2000,      // ~0.5fps while idle
+      catchUpDelayMs: 250,
+      catchUpWindowMs: 1000,
+      fallbackPollMs: null,
+      maxBurstFrames: 30,
+      minObserverPollMs: 1000,
+      coalesceObserverPoll: true,
+      settleAnimationsWhenUnstalled: false
+    },
+    medium: {
+      continuousBurst: false,
+      burstOnStreamEnd: true,
+      streamingRafIntervalMs: 250,  // ~4fps while streaming (v2.0.1 default)
+      idleRafIntervalMs: 500,       // ~2fps while idle
+      catchUpDelayMs: 150,
+      catchUpWindowMs: 2000,
+      fallbackPollMs: null,
+      maxBurstFrames: 60,
+      minObserverPollMs: 250,
+      coalesceObserverPoll: true,
+      settleAnimationsWhenUnstalled: false
+    },
+    high: {
+      continuousBurst: true,
+      burstOnStreamEnd: true,
+      streamingRafIntervalMs: 0,    // Continuous 60fps catch-up (old v2.0.0 behavior)
+      idleRafIntervalMs: 0,
+      catchUpDelayMs: 200,
+      catchUpWindowMs: Infinity,
+      fallbackPollMs: 200,
+      maxBurstFrames: 120,
+      minObserverPollMs: 0,
+      coalesceObserverPoll: false,
+      settleAnimationsWhenUnstalled: true
+    }
+  };
+
+  function normalizeBackgroundMode(mode) {
+    return mode === 'lowest' || mode === 'low' || mode === 'high' ? mode : 'medium';
+  }
+
   let keepAliveEnabled = true;
+  let backgroundMode = 'medium';
+  let profile = BACKGROUND_PROFILES.medium;
   let bgHidden = false;
   let activeStreams = 0;
 
@@ -63,6 +124,46 @@
     } catch (_) {}
   }
 
+  function applyBackgroundConfig(nextEnabled, nextMode) {
+    const wasEnabled = keepAliveEnabled;
+    const prevMode = backgroundMode;
+    keepAliveEnabled = nextEnabled;
+    backgroundMode = normalizeBackgroundMode(nextMode);
+    profile = BACKGROUND_PROFILES[backgroundMode];
+
+    if (!keepAliveEnabled) {
+      clearFallbackTimer();
+      cancelNativeRafProbe();
+      burstActive = false;
+      catchUpBurstUntil = 0;
+      lastStalledRafTs = 0;
+      lastNativeRafTs = performance.now();
+      if (wasEnabled) {
+        flushFrames();
+        flushDueTimers();
+      }
+      return;
+    }
+
+    if (prevMode !== backgroundMode || !wasEnabled) {
+      clearFallbackTimer();
+      lastStalledRafTs = 0;
+      if (!profile.continuousBurst) {
+        burstActive = false;
+        catchUpBurstUntil = 0;
+      }
+      if (isBackgrounded() && pendingRaf.size) {
+        const stalled = isNativeRafStalled();
+        if (profile.continuousBurst && stalled) {
+          pumpStalledRaf(performance.now());
+        }
+        if (realHidden() || stalled || profile.settleAnimationsWhenUnstalled) {
+          scheduleFallbackFlush();
+        }
+      }
+    }
+  }
+
   window.addEventListener('gar:config', (e) => {
     let detail = e?.detail;
     if (typeof detail === 'string') {
@@ -73,7 +174,10 @@
       }
     }
     if (detail && typeof detail === 'object') {
-      keepAliveEnabled = detail.enabled !== false && detail.backgroundKeepAlive !== false;
+      applyBackgroundConfig(
+        detail.enabled !== false && detail.backgroundKeepAlive !== false,
+        detail.backgroundMode !== undefined ? detail.backgroundMode : backgroundMode
+      );
     }
   });
 
@@ -342,10 +446,6 @@
   }
 
   const FRAME_MS = 1000 / 60;
-  const MAX_BURST_FRAMES = 60;
-  const STREAMING_RAF_INTERVAL_MS = 250; // ~4fps while streaming in a stalled hidden tab
-  const IDLE_RAF_INTERVAL_MS = 500;      // ~2fps while idle in a stalled hidden tab
-  const CATCHUP_WINDOW_MS = 2000;        // Brief burst window after stream end / Retry click
   const burstChannel = new MessageChannel();
   let virtualTs = performance.now();
   let burstActive = false;
@@ -371,14 +471,15 @@
     });
   }
 
-  function openCatchUpWindow(durationMs = CATCHUP_WINDOW_MS) {
+  function openCatchUpWindow(durationMs = profile.catchUpWindowMs) {
+    if (profile.continuousBurst || durationMs <= 0) return;
     catchUpBurstUntil = Math.max(catchUpBurstUntil, performance.now() + durationMs);
   }
 
   function startBurst() {
     if (burstActive || !pendingRaf.size || !isNativeRafStalled()) return;
     const now = performance.now();
-    virtualTs = Math.max(virtualTs, now - MAX_BURST_FRAMES * FRAME_MS);
+    virtualTs = Math.max(virtualTs, now - profile.maxBurstFrames * FRAME_MS);
     burstActive = true;
     burstFrames = 0;
     diag.bursts++;
@@ -389,14 +490,14 @@
     if (!pendingRaf.size || !isNativeRafStalled()) return;
     ensureNativeRafProbe();
 
-    if (now < catchUpBurstUntil) {
+    if (profile.continuousBurst || now < catchUpBurstUntil) {
       startBurst();
       return;
     }
 
     if (burstActive) return;
-    const minInterval = activeStreams > 0 ? STREAMING_RAF_INTERVAL_MS : IDLE_RAF_INTERVAL_MS;
-    if (now - lastStalledRafTs < minInterval) return;
+    const minInterval = activeStreams > 0 ? profile.streamingRafIntervalMs : profile.idleRafIntervalMs;
+    if (lastStalledRafTs > 0 && now - lastStalledRafTs < minInterval) return;
 
     lastStalledRafTs = now;
     virtualTs = now;
@@ -411,7 +512,7 @@
       !isBackgrounded() ||
       !pendingRaf.size ||
       now - lastNativeRafTs <= NATIVE_RAF_STALL_MS ||
-      now >= catchUpBurstUntil
+      (!profile.continuousBurst && now >= catchUpBurstUntil)
     ) {
       burstActive = false;
       virtualTs = now;
@@ -423,7 +524,7 @@
     flushDueTimers(now);
     burstFrames++;
     diag.framesRun++;
-    if (virtualTs < now - 1 && burstFrames < MAX_BURST_FRAMES && pendingRaf.size) {
+    if (virtualTs < now - 1 && burstFrames < profile.maxBurstFrames && pendingRaf.size) {
       burstChannel.port2.postMessage(0);
     } else {
       burstActive = false;
@@ -431,14 +532,23 @@
   };
 
   let fallbackTimer = null;
+  function clearFallbackTimer() {
+    if (fallbackTimer) {
+      nativeClearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  }
+
   function scheduleFallbackFlush() {
     if (fallbackTimer) return;
     const delay =
-      performance.now() < catchUpBurstUntil
-        ? 150
-        : activeStreams > 0
-          ? STREAMING_RAF_INTERVAL_MS
-          : IDLE_RAF_INTERVAL_MS;
+      profile.fallbackPollMs !== null
+        ? profile.fallbackPollMs
+        : performance.now() < catchUpBurstUntil
+          ? profile.catchUpDelayMs
+          : activeStreams > 0
+            ? profile.streamingRafIntervalMs
+            : profile.idleRafIntervalMs;
     fallbackTimer = nativeSetTimeout(() => {
       fallbackTimer = null;
       if (!isBackgrounded()) return;
@@ -447,6 +557,8 @@
       if (isNativeRafStalled()) {
         pumpStalledRaf(now);
         if (pendingRaf.size) scheduleFallbackFlush();
+      } else if (profile.settleAnimationsWhenUnstalled && pendingRaf.size) {
+        scheduleFallbackFlush();
       }
     }, delay);
   }
@@ -468,7 +580,9 @@
         runFrame(id, ts);
       });
     }
-    if (isBackgrounded() && (realHidden() || stalled)) scheduleFallbackFlush();
+    if (isBackgrounded() && (realHidden() || stalled || profile.settleAnimationsWhenUnstalled)) {
+      scheduleFallbackFlush();
+    }
     return id;
   };
 
@@ -593,8 +707,8 @@
             this.#ref = new WeakRef(this);
             ioRefs.add(this.#ref);
           }
-          if (isNativeRafStalled() && !observerPollQueued) {
-            observerPollQueued = true;
+          if (isNativeRafStalled() && (!profile.coalesceObserverPoll || !observerPollQueued)) {
+            if (profile.coalesceObserverPoll) observerPollQueued = true;
             zeroDelayChannel.port2.postMessage(-1); // yield then pump on next tick
           }
         }
@@ -777,12 +891,13 @@
   }
 
   let lastObserverPollTs = 0;
-  const MIN_OBSERVER_POLL_MS = 250;
   let observerPollQueued = false;
 
   function pollHiddenObservers(force = false) {
     const now = performance.now();
-    if (!force && now - lastObserverPollTs < MIN_OBSERVER_POLL_MS) return;
+    if (!force && profile.minObserverPollMs > 0 && now - lastObserverPollTs < profile.minObserverPollMs) {
+      return;
+    }
     lastObserverPollTs = now;
     for (const ref of Array.from(ioRefs)) {
       const obs = ref.deref();
@@ -828,11 +943,17 @@
   function onStreamEnd(status = 0, networkError = false) {
     activeStreams = Math.max(0, activeStreams - 1);
     if (isBackgrounded()) {
-      openCatchUpWindow();
+      if (profile.burstOnStreamEnd) {
+        openCatchUpWindow();
+      }
       flushDueTimers();
       if (isNativeRafStalled()) {
-        pumpStalledRaf(performance.now());
+        if (profile.burstOnStreamEnd) {
+          pumpStalledRaf(performance.now());
+        }
         pollHiddenObservers(true);
+        settleAnimations();
+      } else if (profile.settleAnimationsWhenUnstalled) {
         settleAnimations();
       }
     }
@@ -932,6 +1053,8 @@
         pumpStalledRaf(now);
         pollHiddenObservers(force);
         settleAnimations();
+      } else if (profile.settleAnimationsWhenUnstalled) {
+        settleAnimations();
       }
     }
     return { hidden, stalled };
@@ -964,7 +1087,8 @@
           bgHidden,
           realHidden: realHidden(),
           nativeRafStalled: stalled,
-          catchUpActive: performance.now() < catchUpBurstUntil,
+          backgroundMode,
+          catchUpActive: profile.continuousBurst || performance.now() < catchUpBurstUntil,
           ...diag
         })
       })

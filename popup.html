@@ -95,6 +95,23 @@
         </label>
       </div>
 
+      <div class="form-group" id="backgroundModeGroup">
+        <div class="label-row">
+          <label for="backgroundMode">Background Aggressiveness</label>
+          <span class="badge-value" id="backgroundModeVal">Medium</span>
+        </div>
+        <div class="input-range-wrapper">
+          <input type="range" id="backgroundMode" min="0" max="3" step="1" value="2">
+        </div>
+        <div class="range-ticks">
+          <span>Lowest !</span>
+          <span>Low</span>
+          <span>Medium</span>
+          <span>High</span>
+        </div>
+        <span class="help-text" id="backgroundModeHelp">Balanced (~4fps while streaming, brief burst on finish)</span>
+      </div>
+
       <div class="keepalive-status-bar" id="keepAliveStatusBar">
         <div class="keepalive-status-info">
           <span class="status-dot dot-muted" id="keepAliveStatusDot"></span>

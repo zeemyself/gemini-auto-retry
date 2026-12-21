@@ -7,6 +7,38 @@ document.addEventListener('DOMContentLoaded', async () => {
   const maxRetriesVal = document.getElementById('maxRetriesVal');
   const infiniteRetries = document.getElementById('infiniteRetries');
   const backgroundKeepAlive = document.getElementById('backgroundKeepAlive');
+  const backgroundModeGroup = document.getElementById('backgroundModeGroup');
+  const backgroundMode = document.getElementById('backgroundMode');
+  const backgroundModeVal = document.getElementById('backgroundModeVal');
+  const backgroundModeHelp = document.getElementById('backgroundModeHelp');
+
+  const BACKGROUND_MODES = ['lowest', 'low', 'medium', 'high'];
+  const BACKGROUND_MODE_META = {
+    lowest: {
+      label: 'Lowest !',
+      help: '! Experimental: ~0.5fps streaming, no burst on finish — may delay or break rendering/retries',
+      warn: true
+    },
+    low: {
+      label: 'Low',
+      help: 'Lower GPU (~1fps while streaming, shorter burst on finish)',
+      warn: false
+    },
+    medium: {
+      label: 'Medium',
+      help: 'Balanced (~4fps while streaming, brief burst on finish)',
+      warn: false
+    },
+    high: {
+      label: 'High',
+      help: 'Maximum responsiveness (continuous 60fps catch-up, higher GPU)',
+      warn: false
+    }
+  };
+
+  function normalizeBackgroundMode(mode) {
+    return BACKGROUND_MODES.includes(mode) ? mode : 'medium';
+  }
 
   const keepAliveStatusDot = document.getElementById('keepAliveStatusDot');
   const keepAliveStatusText = document.getElementById('keepAliveStatusText');
@@ -46,6 +78,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     'maxRetries',
     'infiniteRetries',
     'backgroundKeepAlive',
+    'backgroundMode',
     'customErrorPatterns',
     'stats'
   ]);
@@ -57,6 +90,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   maxRetries.value = settings.maxRetries !== undefined ? settings.maxRetries : 10;
   infiniteRetries.checked = settings.infiniteRetries !== false;
   backgroundKeepAlive.checked = settings.backgroundKeepAlive !== false;
+  backgroundMode.value = String(BACKGROUND_MODES.indexOf(normalizeBackgroundMode(settings.backgroundMode)));
+
+  function updateBackgroundModeUI() {
+    const mode = BACKGROUND_MODES[parseInt(backgroundMode.value, 10)] || 'medium';
+    const meta = BACKGROUND_MODE_META[mode];
+    backgroundModeVal.textContent = meta.label;
+    backgroundModeVal.classList.toggle('badge-warn', meta.warn);
+    backgroundModeHelp.textContent = meta.help;
+    backgroundModeHelp.classList.toggle('help-warn', meta.warn);
+    const disabled = !backgroundKeepAlive.checked;
+    backgroundMode.disabled = disabled;
+    backgroundModeGroup.classList.toggle('disabled', disabled);
+  }
+  updateBackgroundModeUI();
 
   function updateMaxRetriesUI() {
     if (infiniteRetries.checked) {
@@ -165,6 +212,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateMaxRetriesUI();
   });
 
+  backgroundMode.addEventListener('input', () => {
+    updateBackgroundModeUI();
+  });
+
+  backgroundKeepAlive.addEventListener('change', () => {
+    updateBackgroundModeUI();
+  });
+
   masterToggle.addEventListener('change', (e) => {
     statStatus.textContent = e.target.checked ? 'Active' : 'Disabled';
     statStatus.className = e.target.checked ? 'stat-value text-indigo' : 'stat-value';
@@ -218,6 +273,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       maxRetries: parseInt(maxRetries.value, 10),
       infiniteRetries: infiniteRetries.checked,
       backgroundKeepAlive: backgroundKeepAlive.checked,
+      backgroundMode: BACKGROUND_MODES[parseInt(backgroundMode.value, 10)] || 'medium',
       customErrorPatterns: currentPatterns
     };
 

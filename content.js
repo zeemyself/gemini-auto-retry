@@ -7,6 +7,7 @@
     infiniteRetries: true,
     delaySeconds: 1,
     backgroundKeepAlive: true,
+    backgroundMode: 'medium',
     customErrorPatterns: [
       "Please try again",
       "Rate limit exceeded",
@@ -60,13 +61,18 @@
   let userCancelledForCurrentError = false;
   let lastHandledErrorText = '';
 
+  function normalizeBackgroundMode(mode) {
+    return mode === 'lowest' || mode === 'low' || mode === 'high' ? mode : 'medium';
+  }
+
   function pushConfigToMainWorld() {
     try {
       window.dispatchEvent(
         new CustomEvent('gar:config', {
           detail: JSON.stringify({
             enabled: settings.enabled !== false,
-            backgroundKeepAlive: settings.backgroundKeepAlive !== false
+            backgroundKeepAlive: settings.backgroundKeepAlive !== false,
+            backgroundMode: normalizeBackgroundMode(settings.backgroundMode)
           })
         })
       );
