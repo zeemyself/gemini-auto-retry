@@ -20,10 +20,15 @@
 
   let keepAliveEnabled = true;
   let bgHidden = false;
+  let activeStreams = 0;
 
   // ---- 1. Visibility & Focus/Blur Protection ----
   const docProto = Document.prototype;
   const origHiddenGetter = Object.getOwnPropertyDescriptor(docProto, 'hidden')?.get;
+  const origWebkitHiddenGetter = Object.getOwnPropertyDescriptor(docProto, 'webkitHidden')?.get;
+  const origVisibilityStateGetter = Object.getOwnPropertyDescriptor(docProto, 'visibilityState')?.get;
+  const origWebkitVisibilityStateGetter = Object.getOwnPropertyDescriptor(docProto, 'webkitVisibilityState')?.get;
+  const origHasFocus = docProto.hasFocus;
   const realHidden = () => {
     try {
       return origHiddenGetter ? Boolean(origHiddenGetter.call(document)) : false;
@@ -34,20 +39,29 @@
 
   const isBackgrounded = () => keepAliveEnabled && (bgHidden || realHidden());
 
-  const defineGetter = (obj, prop, value) => {
+  const spoofGetter = (obj, prop, origGetter, spoofValue) => {
     try {
-      Object.defineProperty(obj, prop, { get: () => value, configurable: true });
+      Object.defineProperty(obj, prop, {
+        get() {
+          if (keepAliveEnabled) return spoofValue;
+          return origGetter ? origGetter.call(this) : spoofValue;
+        },
+        configurable: true
+      });
     } catch (_) {}
   };
-  defineGetter(docProto, 'hidden', false);
-  defineGetter(docProto, 'webkitHidden', false);
-  defineGetter(docProto, 'visibilityState', 'visible');
-  defineGetter(docProto, 'webkitVisibilityState', 'visible');
-  try {
-    docProto.hasFocus = function hasFocus() {
-      return true;
-    };
-  } catch (_) {}
+  spoofGetter(docProto, 'hidden', origHiddenGetter, false);
+  spoofGetter(docProto, 'webkitHidden', origWebkitHiddenGetter, false);
+  spoofGetter(docProto, 'visibilityState', origVisibilityStateGetter, 'visible');
+  spoofGetter(docProto, 'webkitVisibilityState', origWebkitVisibilityStateGetter, 'visible');
+  if (typeof origHasFocus === 'function') {
+    try {
+      docProto.hasFocus = function hasFocus() {
+        if (keepAliveEnabled) return true;
+        return origHasFocus.call(this);
+      };
+    } catch (_) {}
+  }
 
   window.addEventListener('gar:config', (e) => {
     let detail = e?.detail;
@@ -67,12 +81,15 @@
     const next = Boolean(e?.detail);
     if (next && !bgHidden) {
       virtualTs = performance.now();
-      if (pendingRaf.size) scheduleFallbackFlush();
+      if (pendingRaf.size && (realHidden() || isNativeRafStalled())) scheduleFallbackFlush();
       flushDueTimers();
     }
     bgHidden = next;
     if (!next) {
       burstActive = false;
+      catchUpBurstUntil = 0;
+      cancelNativeRafProbe();
+      lastNativeRafTs = performance.now();
       flushFrames();
       flushDueTimers();
     }
@@ -86,9 +103,12 @@
       window.dispatchEvent(new CustomEvent('gar:visibility', { detail: hidden ? 'hidden' : 'visible' }));
       if (hidden) {
         virtualTs = performance.now();
-        scheduleFallbackFlush();
+        if (pendingRaf.size) scheduleFallbackFlush();
       } else {
         burstActive = false;
+        catchUpBurstUntil = 0;
+        cancelNativeRafProbe();
+        lastNativeRafTs = performance.now();
         flushFrames();
         flushDueTimers();
       }
@@ -190,7 +210,8 @@
 
   zeroDelayChannel.port1.onmessage = (e) => {
     if (e.data === -1) {
-      if (isNativeRafStalled()) pollHiddenObservers();
+      observerPollQueued = false;
+      if (isNativeRafStalled()) pollHiddenObservers(false);
       return;
     }
     invokeTimerEntry(e.data);
@@ -292,6 +313,7 @@
 
   function isNativeRafStalled() {
     if (!isBackgrounded()) return false;
+    if (probeNativeRafId) return true;
     if (pendingRaf.size > 0) {
       return performance.now() - Math.max(lastNativeRafTs, pendingStartTs) > NATIVE_RAF_STALL_MS;
     }
@@ -302,7 +324,7 @@
     const entry = pendingRaf.get(id);
     if (!entry) return;
     pendingRaf.delete(id);
-    nativeCAF(entry.nativeId);
+    if (entry.nativeId) nativeCAF(entry.nativeId);
     try {
       entry.cb(ts);
     } catch (err) {
@@ -320,11 +342,38 @@
   }
 
   const FRAME_MS = 1000 / 60;
-  const MAX_BURST_FRAMES = 120;
+  const MAX_BURST_FRAMES = 60;
+  const STREAMING_RAF_INTERVAL_MS = 250; // ~4fps while streaming in a stalled hidden tab
+  const IDLE_RAF_INTERVAL_MS = 500;      // ~2fps while idle in a stalled hidden tab
+  const CATCHUP_WINDOW_MS = 2000;        // Brief burst window after stream end / Retry click
   const burstChannel = new MessageChannel();
   let virtualTs = performance.now();
   let burstActive = false;
   let burstFrames = 0;
+  let lastStalledRafTs = 0;
+  let catchUpBurstUntil = 0;
+  let probeNativeRafId = 0;
+
+  function cancelNativeRafProbe() {
+    if (probeNativeRafId) {
+      nativeCAF(probeNativeRafId);
+      probeNativeRafId = 0;
+    }
+  }
+
+  function ensureNativeRafProbe() {
+    if (probeNativeRafId) return;
+    probeNativeRafId = nativeRAF((ts) => {
+      probeNativeRafId = 0;
+      lastNativeRafTs = performance.now();
+      burstActive = false;
+      if (pendingRaf.size) flushFrames(ts);
+    });
+  }
+
+  function openCatchUpWindow(durationMs = CATCHUP_WINDOW_MS) {
+    catchUpBurstUntil = Math.max(catchUpBurstUntil, performance.now() + durationMs);
+  }
 
   function startBurst() {
     if (burstActive || !pendingRaf.size || !isNativeRafStalled()) return;
@@ -336,14 +385,40 @@
     burstChannel.port2.postMessage(0);
   }
 
+  function pumpStalledRaf(now = performance.now()) {
+    if (!pendingRaf.size || !isNativeRafStalled()) return;
+    ensureNativeRafProbe();
+
+    if (now < catchUpBurstUntil) {
+      startBurst();
+      return;
+    }
+
+    if (burstActive) return;
+    const minInterval = activeStreams > 0 ? STREAMING_RAF_INTERVAL_MS : IDLE_RAF_INTERVAL_MS;
+    if (now - lastStalledRafTs < minInterval) return;
+
+    lastStalledRafTs = now;
+    virtualTs = now;
+    flushFrames(now);
+    flushDueTimers(now);
+    diag.framesRun++;
+  }
+
   burstChannel.port1.onmessage = () => {
     const now = performance.now();
-    if (!isBackgrounded() || !pendingRaf.size || now - lastNativeRafTs <= NATIVE_RAF_STALL_MS) {
+    if (
+      !isBackgrounded() ||
+      !pendingRaf.size ||
+      now - lastNativeRafTs <= NATIVE_RAF_STALL_MS ||
+      now >= catchUpBurstUntil
+    ) {
       burstActive = false;
       virtualTs = now;
       return;
     }
     virtualTs = Math.min(virtualTs + FRAME_MS, now);
+    lastStalledRafTs = now;
     flushFrames(virtualTs);
     flushDueTimers(now);
     burstFrames++;
@@ -358,13 +433,22 @@
   let fallbackTimer = null;
   function scheduleFallbackFlush() {
     if (fallbackTimer) return;
+    const delay =
+      performance.now() < catchUpBurstUntil
+        ? 150
+        : activeStreams > 0
+          ? STREAMING_RAF_INTERVAL_MS
+          : IDLE_RAF_INTERVAL_MS;
     fallbackTimer = nativeSetTimeout(() => {
       fallbackTimer = null;
       if (!isBackgrounded()) return;
-      flushDueTimers();
-      if (isNativeRafStalled()) startBurst();
-      if (pendingRaf.size) scheduleFallbackFlush();
-    }, 200);
+      const now = performance.now();
+      flushDueTimers(now);
+      if (isNativeRafStalled()) {
+        pumpStalledRaf(now);
+        if (pendingRaf.size) scheduleFallbackFlush();
+      }
+    }, delay);
   }
 
   window.requestAnimationFrame = function requestAnimationFrame(cb) {
@@ -373,13 +457,18 @@
       pendingStartTs = performance.now();
     }
     const id = ++rafSeq;
+    const stalled = isNativeRafStalled();
     const entry = { cb, nativeId: 0 };
     pendingRaf.set(id, entry);
-    entry.nativeId = nativeRAF((ts) => {
-      lastNativeRafTs = performance.now();
-      runFrame(id, ts);
-    });
-    if (isBackgrounded()) scheduleFallbackFlush();
+    if (stalled) {
+      ensureNativeRafProbe();
+    } else {
+      entry.nativeId = nativeRAF((ts) => {
+        lastNativeRafTs = performance.now();
+        runFrame(id, ts);
+      });
+    }
+    if (isBackgrounded() && (realHidden() || stalled)) scheduleFallbackFlush();
     return id;
   };
 
@@ -387,7 +476,7 @@
     const entry = pendingRaf.get(id);
     if (entry) {
       pendingRaf.delete(id);
-      nativeCAF(entry.nativeId);
+      if (entry.nativeId) nativeCAF(entry.nativeId);
     } else {
       nativeCAF(id);
     }
@@ -504,7 +593,8 @@
             this.#ref = new WeakRef(this);
             ioRefs.add(this.#ref);
           }
-          if (isNativeRafStalled()) {
+          if (isNativeRafStalled() && !observerPollQueued) {
+            observerPollQueued = true;
             zeroDelayChannel.port2.postMessage(-1); // yield then pump on next tick
           }
         }
@@ -686,8 +776,14 @@
     } catch (_) {}
   }
 
-  function pollHiddenObservers() {
+  let lastObserverPollTs = 0;
+  const MIN_OBSERVER_POLL_MS = 250;
+  let observerPollQueued = false;
+
+  function pollHiddenObservers(force = false) {
     const now = performance.now();
+    if (!force && now - lastObserverPollTs < MIN_OBSERVER_POLL_MS) return;
+    lastObserverPollTs = now;
     for (const ref of Array.from(ioRefs)) {
       const obs = ref.deref();
       if (!obs) ioRefs.delete(ref);
@@ -701,7 +797,6 @@
   }
 
   // ---- 6. Read-Only Gemini StreamGenerate Lifecycle Hook (fetch + XHR) ----
-  let activeStreams = 0;
 
   function isGeminiStreamUrl(url) {
     if (typeof url !== 'string') return false;
@@ -733,10 +828,13 @@
   function onStreamEnd(status = 0, networkError = false) {
     activeStreams = Math.max(0, activeStreams - 1);
     if (isBackgrounded()) {
+      openCatchUpWindow();
       flushDueTimers();
-      if (isNativeRafStalled()) startBurst();
-      settleAnimations();
-      if (isNativeRafStalled()) pollHiddenObservers();
+      if (isNativeRafStalled()) {
+        pumpStalledRaf(performance.now());
+        pollHiddenObservers(true);
+        settleAnimations();
+      }
     }
     emitStreamState({
       event: 'end',
@@ -823,16 +921,18 @@
   }
 
   // ---- 7. Heartbeat & Immediate Flush Coordination ----
-  function runBackgroundMaintenance() {
+  function runBackgroundMaintenance(force = false) {
     const hidden = isBackgrounded();
     const stalled = isNativeRafStalled();
     if (hidden) {
-      flushDueTimers();
+      const now = performance.now();
+      if (force) openCatchUpWindow();
+      flushDueTimers(now);
       if (stalled) {
-        startBurst();
-        pollHiddenObservers();
+        pumpStalledRaf(now);
+        pollHiddenObservers(force);
+        settleAnimations();
       }
-      settleAnimations();
     }
     return { hidden, stalled };
   }
@@ -841,10 +941,11 @@
   // mount and animate in <150ms even between background heartbeat ticks.
   window.addEventListener('gar:flush-now', () => {
     if (!isBackgrounded()) return;
+    openCatchUpWindow();
     let pulses = 0;
     const pulseChannel = new MessageChannel();
     pulseChannel.port1.onmessage = () => {
-      runBackgroundMaintenance();
+      runBackgroundMaintenance(true);
       if (++pulses < 8 && isBackgrounded()) {
         nativeSetTimeout(() => pulseChannel.port2.postMessage(0), 35);
       }
@@ -853,7 +954,7 @@
   });
 
   window.addEventListener('gar:tick', () => {
-    const { stalled } = runBackgroundMaintenance();
+    const { stalled } = runBackgroundMaintenance(false);
     window.dispatchEvent(
       new CustomEvent('gar:stats', {
         detail: JSON.stringify({
@@ -863,6 +964,7 @@
           bgHidden,
           realHidden: realHidden(),
           nativeRafStalled: stalled,
+          catchUpActive: performance.now() < catchUpBurstUntil,
           ...diag
         })
       })

@@ -942,9 +942,9 @@
     const cancelBtn = widget.querySelector('#retryWidgetCancel');
 
     let remaining = delaySeconds;
-    progressBar.style.transition = `width ${delaySeconds}s linear`;
+    progressBar.style.transition = `transform ${delaySeconds}s linear`;
     setTimeout(() => {
-      progressBar.style.width = '0%';
+      progressBar.style.transform = 'scaleX(0)';
     }, 50);
 
     countdownInterval = setInterval(() => {
