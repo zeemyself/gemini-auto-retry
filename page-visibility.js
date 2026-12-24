@@ -78,6 +78,9 @@
   }
 
   let keepAliveEnabled = true;
+  // Read-only runtime signal so cooperating MAIN-world extensions (e.g. sukumizu-gemini)
+  // can yield duplicate visibility/timer/rAF/observer hooks while GAR keep-alive is active.
+  window.__garKeepAliveActive = () => keepAliveEnabled;
   let backgroundMode = 'medium';
   let profile = BACKGROUND_PROFILES.medium;
   let bgHidden = false;
